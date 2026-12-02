@@ -134,6 +134,9 @@ class InstallerService : AccessibilityService() {
         val inInstaller = INSTALLER_PKGS.any { pkg.startsWith(it) } || installUiScore(allText) >= 2
         if (!inInstaller) return
 
+        // ---------- 0) 进行中状态：绝不点击（防止误点推荐位“安装”） ----------
+        if (containsAny(allText, WAIT_KEYS)) return
+
         // ---------- 1) 安装完成 / 失败 → 下一个 ----------
         val hasDone = containsAny(allText, DONE_KEYS)
         val hasFail = containsAny(allText, FAIL_KEYS)
@@ -143,11 +146,12 @@ class InstallerService : AccessibilityService() {
             return
         }
 
-        // ---------- 2) ICP 备案类拦截弹窗：按返回键关闭 ----------
+        // ---------- 2) 拦截类弹窗：优先点风险继续按钮，点不了再按返回关闭 ----------
         if (containsAny(allText, BLOCKED_POPUP_KEYS)) {
-            val kb = findButton(nodes, listOf(listOf("知道了", "我知道", "仍要安装", "继续安装")), exact = true)
+            val risky = findButton(nodes, RISKY_KEYS_GROUPS)
+            if (risky != null && risky.isEnabled) { click(risky); return }
+            val kb = findButton(nodes, listOf(listOf("知道了", "我知道", "继续安装")), exact = true)
             if (kb != null && kb.isEnabled) { click(kb); return }
-            // 按钮点不了/找不到 → 返回键关闭弹窗（可反复）
             doBack(allText)
             return
         }
@@ -159,9 +163,26 @@ class InstallerService : AccessibilityService() {
         }
 
         // ---------- 4) 勾选协议/风险确认 ----------
+        // 4a) 勾选框自身带关键词文字
         for (n in nodes) {
-            if (n.checkable && !n.checked && containsAny(n.label, CHECK_KEYS)) {
+            if (n.checkable && !n.checked && n.enabled && containsAny(n.label, CHECK_KEYS)) {
                 click(n.node ?: continue); return
+            }
+        }
+        // 4b) 上下文匹配：页面出现“已了解…存在风险”等文案时，勾选任意未勾选的勾选框
+        //     （荣耀的勾选圆圈无文字，协议文字在相邻节点）
+        if (containsAny(allText, CHECK_CONTEXT_KEYS)) {
+            for (n in nodes) {
+                if (n.checkable && !n.checked && n.enabled) {
+                    click(n.node ?: continue); return
+                }
+            }
+            // 兜底：点击“已了解…”文字所在可点击区域
+            for (n in nodes) {
+                if (n.clickable && n.enabled && containsAny(n.label, CHECK_CONTEXT_KEYS) &&
+                    !containsAny(n.label, DANGER_KEYS) && !containsAny(n.label, RECO_KEYS)) {
+                    click(n.node ?: continue); return
+                }
             }
         }
 
@@ -231,22 +252,14 @@ class InstallerService : AccessibilityService() {
         return s
     }
 
-    /** 是否处于推荐区（“安装此应用的人也安装了”） */
-    private fun isRecoContext(text: String): Boolean = containsAny(text, RECO_KEYS)
-
-    /**
-     * 找按钮。规则：
-     * - 候选必须可点击且文本较短（按钮类）；
-     * - 排除危险词、推荐区文字、包含“安装了/已安装”等推荐文案；
-     * - exact=true 时要求文字与关键词完全一致（防点到长文案）；
-     * - “安装”关键词在推荐语境下要求精确匹配，避免误点推荐列表。
-     */
+    /** 推荐区关键词：绝不点击 */
     private fun findButton(nodes: List<N>, groups: List<List<String>>,
                            exact: Boolean = false, allowFuzzy: Boolean = false): AccessibilityNodeInfo? {
         for (group in groups) {
             var fallback: N? = null
             for (n in nodes) {
                 if (!n.clickable && !n.checkable) continue
+                if (!n.enabled) continue // 跳过置灰按钮，如未勾选时的“继续安装”
                 val label = n.label.trim()
                 if (label.isEmpty() || label.length > (if (exact) 8 else 16)) continue
                 if (containsAny(label, DANGER_KEYS)) continue
@@ -336,7 +349,18 @@ class InstallerService : AccessibilityService() {
     )
 
     /** 完成判定 */
-    private val DONE_KEYS = listOf("安装完成", "应用已安装", "已安装完成", "app installed", "successfully installed")
+    private val DONE_KEYS = listOf("安装完成", "安装成功", "应用已安装", "已安装完成", "app installed", "successfully installed")
+
+    /** 进行中状态：等待，绝不能点 */
+    private val WAIT_KEYS = listOf(
+        "正在安装", "正在检测", "安全检测中", "正在校验", "正在验证", "正在扫描", "installing"
+    )
+
+    /** 勾选上下文：页面出现这些文案时需要勾选 */
+    private val CHECK_CONTEXT_KEYS = listOf(
+        "已了解", "已知悉", "我已知晓", "存在风险", "请谨慎安装", "未经荣耀",
+        "未经审核", "未通过开发者", "风险自负", "了解此应用", "可能无法追溯"
+    )
 
     /** 失败判定 */
     private val FAIL_KEYS = listOf("安装失败", "无法安装", "应用未安装", "已取消", "安装未完成", "未安装应用")
@@ -368,7 +392,7 @@ class InstallerService : AccessibilityService() {
 
     /** 风险继续按钮 */
     private val RISKY_KEYS_GROUPS = listOf(
-        listOf("仍要安装", "我仍要安装", "无视风险", "坚持安装", "继续安装", "风险自负", "install anyway", "install regardless", "仍然安装")
+        listOf("仍要安装", "我仍要安装", "仍然安装", "无视风险", "坚持安装", "继续安装", "风险自负", "install anyway", "install regardless", "仍然安装")
     )
 
     /** 主安装按钮，按优先级 */
