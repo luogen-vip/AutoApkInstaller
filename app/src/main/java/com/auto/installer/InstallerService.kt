@@ -11,7 +11,9 @@ import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
 
 /**
- * 自动安装引擎 v2：
+ * 自动安装引擎 v1.3.3：
+ * - 修复：荣耀风险确认页“存在风险”同时命中拦截弹窗关键词，导致先按返回键关页、勾选逻辑永远不执行。
+ *   现在勾选判断优先于拦截弹窗，且页面要求勾选时绝不按返回键。
  * - 多步骤状态机：弹窗关闭 → 勾选协议 → 风险确认 → 输入名称 → 安装 → 完成 → 下一个
  * - 严禁点击“安装此应用的人也安装了”等推荐位（推荐区排除 + 精确匹配）
  * - 荣耀 ICP 备案弹窗：“知道了”不可点时自动按返回键关闭，再勾选同意并继续
@@ -166,7 +168,8 @@ class InstallerService : AccessibilityService() {
 
         val texts = nodes.map { it.label }.filter { it.isNotBlank() }
         val allText = texts.joinToString("\n")
-        val inInstaller = INSTALLER_PKGS.any { pkg.startsWith(it) } || installUiScore(allText) >= 2
+        val hasCheckContext = containsAny(allText, CHECK_CONTEXT_KEYS)
+        val inInstaller = INSTALLER_PKGS.any { pkg.startsWith(it) } || installUiScore(allText) >= 2 || hasCheckContext
         if (!inInstaller) return
 
         // ---------- 0) 进行中状态：绝不点击（防止误点推荐位“安装”） ----------
@@ -181,44 +184,27 @@ class InstallerService : AccessibilityService() {
             return
         }
 
-        // ---------- 2) 拦截类弹窗：优先点风险继续按钮，点不了再按返回关闭 ----------
-        if (containsAny(allText, BLOCKED_POPUP_KEYS)) {
-            val risky = findButton(nodes, RISKY_KEYS_GROUPS)
-            if (risky != null && risky.isEnabled) { click(risky); return }
-            val kb = findButton(nodes, listOf(listOf("知道了", "我知道", "继续安装")), exact = true)
-            if (kb != null && kb.isEnabled) { click(kb); return }
-            doBack(allText)
-            return
-        }
-
-        // ---------- 3) 普通可关闭弹窗（知道了/关闭/×） ----------
-        val closeBtn = findButton(nodes, CLOSE_KEYS_GROUPS, exact = true)
-        if (closeBtn != null && closeBtn.isEnabled && containsAny(allText, POPUP_HINT_KEYS)) {
-            click(closeBtn); return
-        }
-
-        // ---------- 4) 勾选协议/风险确认（全部直接手势模拟手指点击，最可靠） ----------
-        if (containsAny(allText, CHECK_CONTEXT_KEYS)) {
-            // 关键：优先选“已了解…”协议正文，而不是含相同关键词的标题
-            // （如“未经荣耀安全审核”标题和协议正文都含“未经荣耀”）
-            val cands = nodes.filter { it.bounds.width() > 0 && it.bounds.height() > 0 &&
+        // ---------- 1.5) 勾选协议/风险确认（必须在拦截弹窗之前！）----------
+        // 荣耀风险确认页文字同时命中 BLOCKED_POPUP_KEYS("存在风险")和 CHECK_CONTEXT_KEYS("已了解")，
+        // 若先走拦截逻辑会因按钮置灰找不到而按返回键，把风险页关掉 → 表现为“完全没反应”。
+        // 所以：只要页面上存在未勾选的勾选框类控件，永远先勾选。
+        if (hasCheckContext) {
+            val cands0 = nodes.filter { it.bounds.width() > 0 && it.bounds.height() > 0 &&
                 containsAny(it.label, CHECK_CONTEXT_KEYS) }
-            var textN = cands.firstOrNull { it.label.contains("已了解") }
-                ?: cands.firstOrNull { it.label.contains("已知悉") }
-                ?: cands.firstOrNull { it.label.contains("我已知晓") }
-                ?: cands.firstOrNull { it.label.contains("存在风险") }
-                // 标题一般只有一行（高度小），协议正文多行（高度大）→ 取最高的
-                ?: cands.maxByOrNull { it.bounds.height() }
-
-            val textCy = textN?.bounds?.centerY() ?: -1
+            val textN0 = cands0.firstOrNull { it.label.contains("已了解") }
+                ?: cands0.firstOrNull { it.label.contains("已知悉") }
+                ?: cands0.firstOrNull { it.label.contains("我已知晓") }
+                ?: cands0.firstOrNull { it.label.contains("存在风险") }
+                ?: cands0.maxByOrNull { it.bounds.height() }
+            val textCy0 = textN0?.bounds?.centerY() ?: -1
 
             // 策略1：标准 checkable 控件未勾选 → 优先选与协议文字同一行的，直接手势点它中心
             val checkables = nodes.filter { n ->
                 n.checkable && !n.checked && n.enabled && n.bounds.width() > 0 && n.bounds.height() > 0
             }
-                if (checkables.isNotEmpty()) {
-                val target = if (textCy > 0) {
-                    checkables.minByOrNull { Math.abs(it.bounds.centerY() - textCy) }
+            if (checkables.isNotEmpty()) {
+                val target = if (textCy0 > 0) {
+                    checkables.minByOrNull { Math.abs(it.bounds.centerY() - textCy0) }
                         ?: checkables.first()
                 } else checkables.first()
                 diag("勾选策略1 checkable=${checkables.size} 点(${target.bounds.centerX()},${target.bounds.centerY()})")
@@ -236,6 +222,58 @@ class InstallerService : AccessibilityService() {
                     return
                 }
             }
+            // 策略2.5：厂商自绘勾选框（无 checkable 标记、className 也看不出）
+            // 特征：位于协议文字左侧、近正方形的小控件（24~140px）→ 手势点它
+            if (textN0 != null) {
+                val cyT = textN0.bounds.centerY()
+                val sq = nodes.filter { n ->
+                    n.enabled && !n.bounds.isEmpty &&
+                    n.bounds.width() in 24..140 && n.bounds.height() in 24..140 &&
+                    Math.abs(n.bounds.width() - n.bounds.height()) <= 40 &&
+                    Math.abs(n.bounds.centerY() - cyT) < Math.max(90, textN0.bounds.height()) &&
+                    n.bounds.right <= textN0.bounds.left + 20 &&
+                    !containsAny(n.label, DANGER_KEYS) && !containsAny(n.label, RECO_KEYS)
+                }.minByOrNull { Math.abs(it.bounds.width() - it.bounds.height()) }
+                if (sq != null) {
+                    diag("勾选策略2.5 方形控件(${sq.bounds.centerX()},${sq.bounds.centerY()} ${sq.bounds.width()}x${sq.bounds.height()})")
+                    gestureTap(sq.bounds.centerX(), sq.bounds.centerY())
+                    return
+                }
+            }
+            // 策略1~2.5 都没找到勾选框 → 不 return，继续往下走文字定位兜底（策略3/4），
+            // 且后面拦截弹窗分支会因 hasCheckContext 而跳过返回键。
+        }
+
+        // ---------- 2) 拦截类弹窗：优先点风险继续按钮，点不了再按返回关闭 ----------
+        if (containsAny(allText, BLOCKED_POPUP_KEYS)) {
+            val risky = findButton(nodes, RISKY_KEYS_GROUPS)
+            if (risky != null && risky.isEnabled) { click(risky); return }
+            val kb = findButton(nodes, listOf(listOf("知道了", "我知道", "继续安装")), exact = true)
+            if (kb != null && kb.isEnabled) { click(kb); return }
+            // 关键：页面同时要求勾选协议时（如荣耀风险确认页），绝不能按返回键关页面，
+            // 继续往下走勾选兜底逻辑。
+            if (!hasCheckContext) { doBack(allText); return }
+        }
+
+        // ---------- 3) 普通可关闭弹窗（知道了/关闭/×） ----------
+        val closeBtn = findButton(nodes, CLOSE_KEYS_GROUPS, exact = true)
+        if (closeBtn != null && closeBtn.isEnabled && containsAny(allText, POPUP_HINT_KEYS)) {
+            click(closeBtn); return
+        }
+
+        // ---------- 4) 勾选兜底（策略1/2 已提前到 1.5；这里处理文字被拆分等场景） ----------
+        if (hasCheckContext) {
+            // 关键：优先选“已了解…”协议正文，而不是含相同关键词的标题
+            // （如“未经荣耀安全审核”标题和协议正文都含“未经荣耀”）
+            val cands = nodes.filter { it.bounds.width() > 0 && it.bounds.height() > 0 &&
+                containsAny(it.label, CHECK_CONTEXT_KEYS) }
+            var textN = cands.firstOrNull { it.label.contains("已了解") }
+                ?: cands.firstOrNull { it.label.contains("已知悉") }
+                ?: cands.firstOrNull { it.label.contains("我已知晓") }
+                ?: cands.firstOrNull { it.label.contains("存在风险") }
+                // 标题一般只有一行（高度小），协议正文多行（高度大）→ 取最高的
+                ?: cands.maxByOrNull { it.bounds.height() }
+
             // 策略3：协议文字同一行的可点击控件（勾选框就在文字左侧），手势点最小的一个
             if (textN == null) {
                 // 文字可能被系统拆成多个节点 → 用短关键词再找一次，或用系统级文本搜索
@@ -251,6 +289,7 @@ class InstallerService : AccessibilityService() {
                                     bn.node = hit
                                     hit.getBoundsInScreen(bn.bounds)
                                     bn.label = hit.text?.toString() ?: ""
+                                    bn.clickable = try { hit.isClickable } catch (_: Exception) { false }
                                     if (bn.bounds.width() > 0) { textN = bn; break }
                                 }
                             }
@@ -262,7 +301,7 @@ class InstallerService : AccessibilityService() {
             if (textN != null) {
                 val cy = textN.bounds.centerY()
                 val row = nodes.filter {
-                    it.enabled && it.bounds.width() > 0 && it.bounds.height() > 0 &&
+                    it.clickable && it.enabled && it.bounds.width() > 0 && it.bounds.height() > 0 &&
                         Math.abs(it.bounds.centerY() - cy) < Math.max(60, textN.bounds.height() / 2) &&
                         it.bounds.left < textN.bounds.right &&
                         !containsAny(it.label, DANGER_KEYS) && !containsAny(it.label, RECO_KEYS)
@@ -271,9 +310,15 @@ class InstallerService : AccessibilityService() {
                     diag("勾选策略3 行内控件(${row.bounds.centerX()},${row.bounds.centerY()}${row.bounds.width()}x${row.bounds.height()})")
                     gestureTap(row.bounds.centerX(), row.bounds.centerY()); return
                 }
-                // 策略4：手势点击协议文字左侧偏移位置（勾选圆圈区域）
+                // 策略4：协议整行自身可点击（点行即可切换勾选）→ 点文字中心
+                if (textN.clickable && !textN.bounds.isEmpty) {
+                    diag("勾选策略4 点协议行本身(${textN.bounds.centerX()},${textN.bounds.centerY()})")
+                    gestureTap(textN.bounds.centerX(), textN.bounds.centerY())
+                    return
+                }
+                // 策略5：手势点击协议文字左侧偏移位置（勾选圆圈区域）
                 val tx = Math.max(textN.bounds.left - 60, 30)
-                diag("勾选策略4 文字区(${textN.bounds.left},${textN.bounds.top} ${textN.bounds.width()}x${textN.bounds.height()}) 点($tx,$cy)")
+                diag("勾选策略5 文字区(${textN.bounds.left},${textN.bounds.top} ${textN.bounds.width()}x${textN.bounds.height()}) 点($tx,$cy)")
                 gestureTap(tx, cy)
                 return
             }
@@ -298,6 +343,13 @@ class InstallerService : AccessibilityService() {
                 handler.postDelayed(retry, 600)
                 return
             }
+        }
+
+        // ---------- 5.5) 页面有勾选上下文但一直没点成（如策略全落空）→ 等待重试，绝不点安装/返回 ----------
+        if (hasCheckContext && containsAny(allText, BLOCKED_POPUP_KEYS)) {
+            // 有勾选要求且属于风险页：不点安装（按钮多半置灰），交给事件重试+看门狗
+            diag("勾选兜底：等待勾选框出现")
+            return
         }
 
         // ---------- 6) 风险检测：仍要安装 ----------
