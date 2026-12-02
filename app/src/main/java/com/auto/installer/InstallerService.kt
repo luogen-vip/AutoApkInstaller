@@ -199,7 +199,7 @@ class InstallerService : AccessibilityService() {
 
         // ---------- 4) 勾选协议/风险确认（全部直接手势模拟手指点击，最可靠） ----------
         if (containsAny(allText, CHECK_CONTEXT_KEYS)) {
-            val textN = nodes.firstOrNull { containsAny(it.label, CHECK_CONTEXT_KEYS) && it.bounds.width() > 0 }
+            var textN = nodes.firstOrNull { containsAny(it.label, CHECK_CONTEXT_KEYS) && it.bounds.width() > 0 }
             val textCy = textN?.bounds?.centerY() ?: -1
 
             // 策略1：标准 checkable 控件未勾选 → 优先选与协议文字同一行的，直接手势点它中心
@@ -225,6 +225,28 @@ class InstallerService : AccessibilityService() {
                 }
             }
             // 策略3：协议文字同一行的可点击控件（勾选框就在文字左侧），手势点最小的一个
+            if (textN == null) {
+                // 文字可能被系统拆成多个节点 → 用短关键词再找一次，或用系统级文本搜索
+                textN = nodes.firstOrNull { containsAny(it.label, SHORT_CONTEXT_KEYS) && it.bounds.width() > 0 }
+                if (textN == null) {
+                    try {
+                        for (w in windows ?: emptyList()) {
+                            val r = w.root ?: continue
+                            for (key in listOf("已了解", "已知悉", "存在风险")) {
+                                val hit = r.findAccessibilityNodeInfosByText(key)?.firstOrNull()
+                                if (hit != null) {
+                                    val bn = N()
+                                    bn.node = hit
+                                    hit.getBoundsInScreen(bn.bounds)
+                                    bn.label = hit.text?.toString() ?: ""
+                                    if (bn.bounds.width() > 0) { textN = bn; break }
+                                }
+                            }
+                            if (textN != null) break
+                        }
+                    } catch (_: Exception) { }
+                }
+            }
             if (textN != null) {
                 val cy = textN.bounds.centerY()
                 val row = nodes.filter {
@@ -468,6 +490,9 @@ class InstallerService : AccessibilityService() {
         "已了解", "已知悉", "我已知晓", "存在风险", "请谨慎安装", "未经荣耀",
         "未经审核", "未通过开发者", "风险自负", "了解此应用", "可能无法追溯"
     )
+
+    /** 拆分文字场景的短关键词 */
+    private val SHORT_CONTEXT_KEYS = listOf("已了解", "已知悉", "知晓", "风险", "谨慎")
 
     /** 失败判定 */
     private val FAIL_KEYS = listOf("安装失败", "无法安装", "应用未安装", "已取消", "安装未完成", "未安装应用")
