@@ -118,16 +118,49 @@ class InstallerService : AccessibilityService() {
         var editable = false
         var enabled = true
         var isLeafButton = false
+        var bounds = android.graphics.Rect()
+        var windowLayer = 0
+    }
+
+    /**
+     * 扫描【所有窗口】：弹窗/对话框/安全中心可能是独立窗口，
+     * rootInActiveWindow 只能看到活动窗口，这是之前勾选框和弹窗识别不到的关键原因。
+     */
+    private fun collectAllWindows(out: ArrayList<N>): String {
+        var activePkg = ""
+        try {
+            val wins = windows
+            if (wins != null && wins.isNotEmpty()) {
+                for (w in wins) {
+                    try {
+                        val r = w.root ?: continue
+                        val pkg = r.packageName?.toString() ?: continue
+                        if (pkg == packageName) continue
+                        if (w.isActive) activePkg = pkg
+                        collect(r, out, 0, w.layer)
+                    } catch (_: Exception) { }
+                }
+            }
+        } catch (_: Exception) { }
+        if (out.isEmpty()) {
+            rootInActiveWindow?.let {
+                activePkg = it.packageName?.toString() ?: ""
+                if (activePkg != packageName) collect(it, out, 0, 0)
+            }
+        }
+        // 去重（同一节点可能在多窗口扫描中出现）
+        val seen = HashSet<String>()
+        out.removeAll { n ->
+            val k = n.label + "|" + n.bounds.toString()
+            !seen.add(k)
+        }
+        return activePkg
     }
 
     private fun process(force: Boolean) {
-        val root = rootInActiveWindow ?: return
-        val pkg = root.packageName?.toString() ?: return
-        if (pkg == packageName) return
-
         val nodes = ArrayList<N>()
-        collect(root, nodes, 0)
-        if (nodes.isEmpty()) return
+        val pkg = collectAllWindows(nodes)
+        if (pkg == packageName || nodes.isEmpty()) return
 
         val texts = nodes.map { it.label }.filter { it.isNotBlank() }
         val allText = texts.joinToString("\n")
@@ -162,26 +195,60 @@ class InstallerService : AccessibilityService() {
             click(closeBtn); return
         }
 
-        // ---------- 4) 勾选协议/风险确认 ----------
-        // 4a) 勾选框自身带关键词文字
-        for (n in nodes) {
-            if (n.checkable && !n.checked && n.enabled && containsAny(n.label, CHECK_KEYS)) {
-                click(n.node ?: continue); return
-            }
-        }
-        // 4b) 上下文匹配：页面出现“已了解…存在风险”等文案时，勾选任意未勾选的勾选框
-        //     （荣耀的勾选圆圈无文字，协议文字在相邻节点）
+        // ---------- 4) 勾选协议/风险确认（多策略 + 手势坐标点击兜底） ----------
         if (containsAny(allText, CHECK_CONTEXT_KEYS)) {
+            // 策略1：标准 checkable 控件未勾选（任意文字）
             for (n in nodes) {
-                if (n.checkable && !n.checked && n.enabled) {
-                    click(n.node ?: continue); return
+                if (n.checkable && !n.checked && n.enabled) { clickSmart(n); return }
+            }
+            // 策略2：className 是 CheckBox/RadioButton/Switch/ToggleButton 但系统未标记 checkable
+            for (n in nodes) {
+                if (!n.checked && n.enabled &&
+                    (n.className.contains("CheckBox") || n.className.contains("RadioButton") ||
+                     n.className.contains("Switch") || n.className.contains("ToggleButton") ||
+                     n.className.contains("CheckedTextView"))) {
+                    clickSmart(n); return
                 }
             }
-            // 兜底：点击“已了解…”文字所在可点击区域
+            // 策略3：找到“已了解…”文字节点，点击它同一行（同 y 中线）的可点击控件（勾选框就在文字左侧）
+            val textN = nodes.firstOrNull { containsAny(it.label, CHECK_CONTEXT_KEYS) && it.bounds.width() > 0 }
+            if (textN != null) {
+                val cy = textN.bounds.centerY()
+                // 3a: 文字节点本身可点击 → 点它
+                var anc: AccessibilityNodeInfo? = textN.node
+                var d2 = 0
+                while (anc != null && d2 < 8) {
+                    if (anc.isClickable) break
+                    anc = anc.parent; d2++
+                }
+                if (anc != null && anc.isClickable) {
+                    val rn = N()
+                    rn.node = anc
+                    rn.label = textN.label
+                    try { anc.getBoundsInScreen(rn.bounds) } catch (_: Exception) { }
+                    rn.enabled = true
+                    clickSmart(rn, label = textN.label); return
+                }
+                // 3b: 同一行的可点击节点（排除推荐/危险）
+                val row = nodes.filter {
+                    it.clickable && it.enabled && it.bounds.width() > 0 &&
+                        Math.abs(it.bounds.centerY() - cy) < Math.max(60, textN.bounds.height() / 2) &&
+                        !containsAny(it.label, DANGER_KEYS) && !containsAny(it.label, RECO_KEYS)
+                }.minByOrNull { it.bounds.width() } // 最小的（通常是勾选框本身）
+                if (row != null) { clickSmart(row); return }
+                // 3c: 直接手势点击文字左侧的勾选位置（文字左边 40px，或文字行首）
+                val tx = Math.max(textN.bounds.left - 60, 30)
+                if (textN.bounds.centerY() > 0) {
+                    gestureTap(tx, cy)
+                    return
+                }
+            }
+        } else {
+            // 勾选框自身带关键词文字的场景
             for (n in nodes) {
-                if (n.clickable && n.enabled && containsAny(n.label, CHECK_CONTEXT_KEYS) &&
-                    !containsAny(n.label, DANGER_KEYS) && !containsAny(n.label, RECO_KEYS)) {
-                    click(n.node ?: continue); return
+                if ((n.checkable || n.className.contains("CheckBox")) && !n.checked && n.enabled &&
+                    containsAny(n.label, CHECK_KEYS)) {
+                    clickSmart(n); return
                 }
             }
         }
@@ -207,7 +274,7 @@ class InstallerService : AccessibilityService() {
         if (btn != null) { click(btn); return }
 
         if (force) {
-            root.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
+            rootInActiveWindow?.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
             handler.postDelayed(retry, 800)
         }
     }
@@ -222,7 +289,7 @@ class InstallerService : AccessibilityService() {
         performGlobalAction(GLOBAL_ACTION_BACK)
     }
 
-    private fun collect(node: AccessibilityNodeInfo?, out: ArrayList<N>, depth: Int) {
+    private fun collect(node: AccessibilityNodeInfo?, out: ArrayList<N>, depth: Int, layer: Int = 0) {
         if (node == null || depth > 45) return
         val n = N()
         n.node = node
@@ -235,12 +302,14 @@ class InstallerService : AccessibilityService() {
         n.checked = node.isChecked
         n.editable = n.className.contains("EditText")
         n.enabled = node.isEnabled
+        n.windowLayer = layer
+        try { node.getBoundsInScreen(n.bounds) } catch (_: Exception) { }
         n.isLeafButton = n.clickable && n.label.isNotEmpty() && n.label.length <= 12 &&
             (n.className.contains("Button") || n.className.contains("TextView") ||
                 n.className.contains("CheckBox") || n.className.contains("Text"))
         out.add(n)
         for (i in 0 until node.childCount) {
-            try { collect(node.getChild(i), out, depth + 1) } catch (_: Exception) { }
+            try { collect(node.getChild(i), out, depth + 1, layer) } catch (_: Exception) { }
         }
     }
 
@@ -293,7 +362,43 @@ class InstallerService : AccessibilityService() {
         lastClickTime = now
         val ok = node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
         if (!ok) node.parent?.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        if (!ok) {
+            // performAction 失败 → 手势坐标点击兜底
+            val r = android.graphics.Rect()
+            try { node.getBoundsInScreen(r); if (!r.isEmpty) gestureTap(r.centerX(), r.centerY()) } catch (_: Exception) { }
+        }
         lastActivity = now
+    }
+
+    /** 智能点击 N 节点：先无障碍动作，失败则手势坐标点击 */
+    private fun clickSmart(n: N, label: String? = null) {
+        val node = n.node ?: return
+        val key = (label ?: n.label) + "|smart|" + n.bounds.toString()
+        val now = System.currentTimeMillis()
+        if (key == lastClickKey && now - lastClickTime < 1000) return
+        lastClickKey = key
+        lastClickTime = now
+        lastActivity = now
+        var ok = try { node.performAction(AccessibilityNodeInfo.ACTION_CLICK) } catch (_: Exception) { false }
+        if (!ok) {
+            try { node.parent?.performAction(AccessibilityNodeInfo.ACTION_CLICK) } catch (_: Exception) { }
+        }
+        // 无论动作是否成功，若控件较小且带坐标，用手势再确认点击一次（厂商自绘控件经常无响应）
+        if (!ok && !n.bounds.isEmpty) {
+            gestureTap(n.bounds.centerX(), n.bounds.centerY())
+        }
+    }
+
+    /** 手势点击屏幕坐标（对自绘控件/非标准控件最可靠） */
+    private fun gestureTap(x: Int, y: Int) {
+        if (x <= 0 || y <= 0) return
+        try {
+            val path = android.graphics.Path().apply { moveTo(x.toFloat(), y.toFloat()) }
+            val stroke = android.accessibilityservice.GestureDescription.StrokeDescription(path, 0, 60)
+            dispatchGesture(android.accessibilityservice.GestureDescription.Builder()
+                .addStroke(stroke).build(), null, null)
+        } catch (_: Exception) { }
+        lastActivity = System.currentTimeMillis()
     }
 
     fun finishCurrent(success: Boolean, dismissBtn: AccessibilityNodeInfo? = null) {
