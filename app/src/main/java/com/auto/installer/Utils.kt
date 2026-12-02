@@ -109,6 +109,25 @@ object PermissionHelper {
                 android.content.pm.PackageManager.PERMISSION_GRANTED
         }
 
+    /** 悬浮窗（显示在其他应用上层）权限：有它才能从后台自动唤起下一个安装界面 */
+    fun canDrawOverlays(context: Context): Boolean =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) Settings.canDrawOverlays(context) else true
+
+    fun openOverlaySettings(context: Context) {
+        try {
+            context.startActivity(
+                Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + context.packageName))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+        } catch (_: Exception) {
+            try {
+                context.startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                })
+            } catch (_: Exception) { }
+        }
+    }
+
     fun openAccessibilitySettings(context: Context) {
         try {
             // 部分厂商页面不同：先尝试直达本服务页

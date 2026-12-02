@@ -35,6 +35,8 @@ class InstallerService : AccessibilityService() {
         @Volatile private var lastClickTime = 0L
         @Volatile private var currentApk: String? = null
         @Volatile private var backCount = 0
+        @Volatile private var lastLaunchTime = 0L
+        @Volatile private var launchRetries = 0
         var okCount = 0; private set
         var failCount = 0; private set
 
@@ -47,6 +49,8 @@ class InstallerService : AccessibilityService() {
             okCount = 0
             failCount = 0
             backCount = 0
+            lastLaunchTime = 0L
+            launchRetries = 0
             state = STATE_INSTALLING
             lastActivity = System.currentTimeMillis()
             handler.postDelayed({ ServiceHolder.get()?.launchCurrent() }, 600)
@@ -63,6 +67,15 @@ class InstallerService : AccessibilityService() {
                 override fun run() {
                     if (state == STATE_INSTALLING) {
                         val idle = System.currentTimeMillis() - lastActivity
+                        // 唤起兜底：发出安装 intent 后 25 秒内没有任何事件
+                        // （后台启动可能被系统静默拦截）→ 重新唤起，最多重试 2 次
+                        if (lastLaunchTime > 0 && idle > 25_000 && launchRetries < 2) {
+                            launchRetries++
+                            ServiceHolder.get()?.let {
+                                Toast.makeText(it, "自动唤起失败，正在重试($launchRetries/2)", Toast.LENGTH_SHORT).show()
+                                it.launchCurrent()
+                            }
+                        }
                         if (idle > 25_000) ServiceHolder.get()?.tryProcess(true)
                         if (idle > 180_000) {
                             ServiceHolder.get()?.let {
@@ -102,6 +115,11 @@ class InstallerService : AccessibilityService() {
         if (event?.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
             event?.eventType != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) return
         lastActivity = System.currentTimeMillis()
+        // 安装界面已经出现 → 唤起成功，重置重试计数
+        if (INSTALLER_PKGS.any { (event.packageName?.toString() ?: "").startsWith(it) }) {
+            lastLaunchTime = 0L
+            launchRetries = 0
+        }
         handler.removeCallbacks(pending)
         handler.postDelayed(pending, 300)
     }
@@ -178,8 +196,18 @@ class InstallerService : AccessibilityService() {
         // ---------- 1) 安装完成 / 失败 → 下一个 ----------
         val hasDone = containsAny(allText, DONE_KEYS)
         val hasFail = containsAny(allText, FAIL_KEYS)
-        if (hasDone || hasFail) {
-            val doneBtn = findButton(nodes, listOf(listOf("完成", "打开", "done", "open")), allowFuzzy = true)
+        // 补充判定：完成页有时只显示“完成/打开”按钮而无“安装成功”文案。
+        // 安全限制：失败页、风险/拦截页不做此判定，避免误判。
+        var doneBtn: AccessibilityNodeInfo? = null
+        if (!hasFail && !containsAny(allText, BLOCKED_POPUP_KEYS) &&
+            !containsAny(allText, RISKY_KEYS_GROUPS.flatten()) &&
+            !containsAny(allText, WAIT_KEYS)) {
+            doneBtn = findButton(nodes, listOf(listOf("完成", "打开", "done", "open")), exact = true)
+        }
+        if (hasDone || hasFail || doneBtn != null) {
+            if (doneBtn == null) {
+                doneBtn = findButton(nodes, listOf(listOf("完成", "打开", "done", "open")), allowFuzzy = true)
+            }
             finishCurrent(!hasFail, doneBtn)
             return
         }
@@ -534,7 +562,12 @@ class InstallerService : AccessibilityService() {
         if (!f.exists()) { failCount++; index++; launchCurrent(); return }
         currentApk = path
         lastActivity = System.currentTimeMillis()
+        lastLaunchTime = System.currentTimeMillis()
         Toast.makeText(this, "正在安装(${index + 1}/${queue.size})：${f.name}", Toast.LENGTH_SHORT).show()
+        // 悬浮窗权限是后台唤起安装界面的必要条件（Android 10+ 后台启动限制）
+        if (!PermissionHelper.canDrawOverlays(this)) {
+            Toast.makeText(this, "警告：未开启悬浮窗权限，可能无法自动唤起下一个安装！", Toast.LENGTH_LONG).show()
+        }
         InstallLauncher.launch(this, f)
     }
 
@@ -574,11 +607,12 @@ class InstallerService : AccessibilityService() {
     /** 失败判定 */
     private val FAIL_KEYS = listOf("安装失败", "无法安装", "应用未安装", "已取消", "安装未完成", "未安装应用")
 
-    /** ICP 备案/拦截类弹窗 → 返回键关闭 */
+    /** ICP 备案/拦截类弹窗 → 返回键关闭；有“仍要安装/仍然安装”则直接点它 */
     private val BLOCKED_POPUP_KEYS = listOf(
         "icp备案", "未进行icp", "备案", "工信部", "未上架", "未经审核", "安全检测未通过",
         "应用来源不明", "风险应用提醒", "存在风险", "检测到风险", "禁止安装",
-        "该应用未经过", "icp", "domain filed"
+        "该应用未经过", "icp", "domain filed",
+        "未验证应用", "身份未经核实", "无法追溯", "未通过开发者身份验证"
     )
 
     /** 普通弹窗提示词（配合关闭按钮） */
@@ -615,7 +649,7 @@ class InstallerService : AccessibilityService() {
     private val RECO_KEYS = listOf(
         "也安装了", "还安装了", "也在安装", "推荐", "猜你", "猜您", "喜欢", "大家都在",
         "更多应用", "热门", "精品", "广告", " Advertisement", "Sponsored",
-        "正在安装", "已安装的应用", "安装过的应用"
+        "正在安装", "已安装的应用", "安装过的应用", "查找相似"
     )
 
     /** 危险词：绝不点击 */

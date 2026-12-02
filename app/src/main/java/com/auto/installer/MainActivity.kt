@@ -92,8 +92,9 @@ class MainActivity : AppCompatActivity() {
         val a11y = PermissionHelper.isAccessibilityEnabled(this)
         val install = PermissionHelper.canInstallUnknownApps(this)
         val storage = PermissionHelper.hasStoragePermission(this)
+        val overlay = PermissionHelper.canDrawOverlays(this)
 
-        if (a11y && install && storage) {
+        if (a11y && install && storage && overlay) {
             cardPermission.visibility = android.view.View.GONE
             tvStatus.text = "权限已就绪，自动安装引擎运行中"
         } else {
@@ -101,9 +102,10 @@ class MainActivity : AppCompatActivity() {
             val missing = ArrayList<String>()
             if (!storage) missing.add("文件访问")
             if (!install) missing.add("安装未知应用")
+            if (!overlay) missing.add("悬浮窗(自动唤起下一个)")
             if (!a11y) missing.add("无障碍服务")
             tvPermTitle.text = "尚需授权：" + missing.joinToString("、")
-            tvPermDesc.text = "开启无障碍服务后，安装界面上的“安装/继续/仍要安装/完成”等按钮会被自动点击；授权完成后立即自动安装，无需重复操作。"
+            tvPermDesc.text = "开启无障碍服务后，安装界面上的“安装/继续/仍要安装/完成”等按钮会被自动点击；开启悬浮窗权限后，才能装完一个自动唤起下一个（连续安装必需）。"
             btnGrant.text = "去授权（" + missing.size + "项）"
         }
     }
@@ -112,6 +114,7 @@ class MainActivity : AppCompatActivity() {
         return when {
             !PermissionHelper.hasStoragePermission(this) -> "storage"
             !PermissionHelper.canInstallUnknownApps(this) -> "install"
+            !PermissionHelper.canDrawOverlays(this) -> "overlay"
             !PermissionHelper.isAccessibilityEnabled(this) -> "a11y"
             else -> null
         }
@@ -121,6 +124,7 @@ class MainActivity : AppCompatActivity() {
         when (nextMissing()) {
             "storage" -> PermissionHelper.openStorageSettings(this)
             "install" -> PermissionHelper.openInstallPermissionSettings(this)
+            "overlay" -> PermissionHelper.openOverlaySettings(this)
             else -> PermissionHelper.openAccessibilitySettings(this)
         }
         Toast.makeText(this, "授权完成后返回本应用，立即生效", Toast.LENGTH_SHORT).show()
