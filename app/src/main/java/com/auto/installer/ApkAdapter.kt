@@ -10,7 +10,7 @@ import java.io.File
 import java.util.Locale
 
 class ApkAdapter(
-    private val items: MutableList<File>,
+    val items: MutableList<File>,
     private val onCheckedChange: () -> Unit
 ) : RecyclerView.Adapter<ApkAdapter.VH>() {
 

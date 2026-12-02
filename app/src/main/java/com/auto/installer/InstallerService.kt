@@ -46,7 +46,7 @@ class InstallerService : AccessibilityService() {
             state = STATE_INSTALLING
             lastActivity = System.currentTimeMillis()
             // 服务可能还没连上，等一拍再发起第一个
-            handler.postDelayed({ launchCurrent() }, 600)
+            handler.postDelayed({ ServiceHolder.get()?.launchCurrent() }, 600)
             scheduleWatchdog()
         }
 
@@ -137,7 +137,7 @@ class InstallerService : AccessibilityService() {
 
         // 1) 安装完成 → 进入下一个
         if (containsAny(allText, DONE_KEYS)) {
-            val doneBtn = findBest(clickables, texts, listOf("完成", "打开", "done", "open"))
+            val doneBtn = findBest(clickables, texts, listOf(listOf("完成", "打开", "done", "open")))
             if (containsAny(allText, FAIL_KEYS)) {
                 finishCurrent(false, doneBtn)
             } else {
@@ -148,7 +148,7 @@ class InstallerService : AccessibilityService() {
 
         // 2) 失败/中止 → 结束当前，跳下一个
         if (containsAny(allText, FAIL_KEYS)) {
-            val okBtn = findBest(clickables, texts, listOf("确定", "好", "ok"))
+            val okBtn = findBest(clickables, texts, listOf(listOf("确定", "好", "ok")))
             finishCurrent(false, okBtn)
             return
         }
