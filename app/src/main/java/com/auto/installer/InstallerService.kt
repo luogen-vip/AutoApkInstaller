@@ -1,6 +1,7 @@
 package com.auto.installer
 
 import android.accessibilityservice.AccessibilityService
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.view.accessibility.AccessibilityEvent
@@ -10,13 +11,12 @@ import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
 
 /**
- * 自动安装引擎：
- * 1. 主界面勾选并确认后，把队列交给本服务；
- * 2. 服务逐个发起系统安装界面，并用无障碍识别并自动点击按钮；
- * 3. 各厂商界面不同没关系：按「按钮文字/描述 + 可点击属性」智能匹配，
- *    且绝不点击 取消/拒绝/返回 类按钮；
- * 4. 检测到「完成/安装完成」才进入下一个（安装完成才会继续，不会抢跑）；
- * 5. 卡死/弹窗超时由看门狗兜底，跳过或重试，保证队列继续。
+ * 自动安装引擎 v2：
+ * - 多步骤状态机：弹窗关闭 → 勾选协议 → 风险确认 → 输入名称 → 安装 → 完成 → 下一个
+ * - 严禁点击“安装此应用的人也安装了”等推荐位（推荐区排除 + 精确匹配）
+ * - 荣耀 ICP 备案弹窗：“知道了”不可点时自动按返回键关闭，再勾选同意并继续
+ * - 病毒/捆绑包检测：“仍要安装/无视风险”等；捆绑包名称输入任意文本即可继续
+ * - 弹窗重复弹出可多次关闭；卡死由看门狗兜底
  */
 class InstallerService : AccessibilityService() {
 
@@ -32,6 +32,7 @@ class InstallerService : AccessibilityService() {
         @Volatile private var lastClickKey = ""
         @Volatile private var lastClickTime = 0L
         @Volatile private var currentApk: String? = null
+        @Volatile private var backCount = 0
         var okCount = 0; private set
         var failCount = 0; private set
 
@@ -43,9 +44,9 @@ class InstallerService : AccessibilityService() {
             index = 0
             okCount = 0
             failCount = 0
+            backCount = 0
             state = STATE_INSTALLING
             lastActivity = System.currentTimeMillis()
-            // 服务可能还没连上，等一拍再发起第一个
             handler.postDelayed({ ServiceHolder.get()?.launchCurrent() }, 600)
             scheduleWatchdog()
         }
@@ -60,20 +61,14 @@ class InstallerService : AccessibilityService() {
                 override fun run() {
                     if (state == STATE_INSTALLING) {
                         val idle = System.currentTimeMillis() - lastActivity
-                        if (idle > 25_000) {
-                            // 界面可能卡住：再试一次点击逻辑
-                            ServiceHolder.get()?.tryProcess(true)
-                        }
-                        if (idle > 150_000) {
-                            // 真正卡死：跳过当前，继续队列
+                        if (idle > 25_000) ServiceHolder.get()?.tryProcess(true)
+                        if (idle > 180_000) {
                             ServiceHolder.get()?.let {
                                 Toast.makeText(it, "当前安装超时，已跳过", Toast.LENGTH_SHORT).show()
                                 it.finishCurrent(false)
                             }
                         }
                         scheduleWatchdog()
-                    } else if (state == STATE_INSTALLING || state == STATE_IDLE) {
-                        handler.postDelayed(this, 5000)
                     }
                 }
             }, 5000)
@@ -82,24 +77,20 @@ class InstallerService : AccessibilityService() {
         fun progressText(): String = "进度 ${index}/${queue.size} 成功 $okCount 失败 $failCount"
     }
 
-    /** 弱引用持有，便于 companion 回调实例 */
     object ServiceHolder {
         @Volatile var get: (() -> InstallerService?) = { null }
     }
 
     private val pending = Runnable { tryProcess(false) }
+    private val retry = Runnable { tryProcess(false) }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         ServiceHolder.get = { this }
-        Toast.makeText(this, "自动安装引擎已就绪", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "自动安装引擎 v2 已就绪", Toast.LENGTH_SHORT).show()
     }
 
-    override fun onDestroy() {
-        ServiceHolder.get = { null }
-        super.onDestroy()
-    }
-
+    override fun onDestroy() { ServiceHolder.get = { null }; super.onDestroy() }
     override fun onInterrupt() {}
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -107,129 +98,176 @@ class InstallerService : AccessibilityService() {
         if (event?.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
             event?.eventType != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) return
         lastActivity = System.currentTimeMillis()
-        // 防抖：界面变化很频繁，延迟一点再做一次全局判断
         handler.removeCallbacks(pending)
         handler.postDelayed(pending, 300)
     }
 
     fun tryProcess(force: Boolean) {
-        try {
-            process(force)
-        } catch (_: Exception) {
-        }
+        try { process(force) } catch (_: Exception) { }
+    }
+
+    // ---------------- 节点数据 ----------------
+
+    private class N {
+        var node: AccessibilityNodeInfo? = null
+        var label: String = ""
+        var className: String = ""
+        var clickable = false
+        var checkable = false
+        var checked = false
+        var editable = false
+        var enabled = true
+        var isLeafButton = false
     }
 
     private fun process(force: Boolean) {
         val root = rootInActiveWindow ?: return
         val pkg = root.packageName?.toString() ?: return
-
-        // 不处理我们自己的界面
         if (pkg == packageName) return
 
-        val texts = ArrayList<String>()
-        val clickables = ArrayList<AccessibilityNodeInfo>()
-        collect(root, texts, clickables, 0)
+        val nodes = ArrayList<N>()
+        collect(root, nodes, 0)
+        if (nodes.isEmpty()) return
 
+        val texts = nodes.map { it.label }.filter { it.isNotBlank() }
         val allText = texts.joinToString("\n")
-        val hasInstallUi = INSTALLER_PKGS.any { pkg.startsWith(it) } ||
-            installUiScore(allText) >= 2
-        if (!hasInstallUi) return
+        val inInstaller = INSTALLER_PKGS.any { pkg.startsWith(it) } || installUiScore(allText) >= 2
+        if (!inInstaller) return
 
-        // 1) 安装完成 → 进入下一个
-        if (containsAny(allText, DONE_KEYS)) {
-            val doneBtn = findBest(clickables, texts, listOf(listOf("完成", "打开", "done", "open")))
-            if (containsAny(allText, FAIL_KEYS)) {
-                finishCurrent(false, doneBtn)
-            } else {
-                finishCurrent(true, doneBtn)
+        // ---------- 1) 安装完成 / 失败 → 下一个 ----------
+        val hasDone = containsAny(allText, DONE_KEYS)
+        val hasFail = containsAny(allText, FAIL_KEYS)
+        if (hasDone || hasFail) {
+            val doneBtn = findButton(nodes, listOf(listOf("完成", "打开", "done", "open")), allowFuzzy = true)
+            finishCurrent(!hasFail, doneBtn)
+            return
+        }
+
+        // ---------- 2) ICP 备案类拦截弹窗：按返回键关闭 ----------
+        if (containsAny(allText, BLOCKED_POPUP_KEYS)) {
+            val kb = findButton(nodes, listOf(listOf("知道了", "我知道", "仍要安装", "继续安装")), exact = true)
+            if (kb != null && kb.enabled) { click(kb); return }
+            // 按钮点不了/找不到 → 返回键关闭弹窗（可反复）
+            doBack(allText)
+            return
+        }
+
+        // ---------- 3) 普通可关闭弹窗（知道了/关闭/×） ----------
+        val closeBtn = findButton(nodes, CLOSE_KEYS_GROUPS, exact = true)
+        if (closeBtn != null && closeBtn.enabled && containsAny(allText, POPUP_HINT_KEYS)) {
+            click(closeBtn); return
+        }
+
+        // ---------- 4) 勾选协议/风险确认 ----------
+        for (n in nodes) {
+            if (n.checkable && !n.checked && containsAny(n.label, CHECK_KEYS)) {
+                click(n.node ?: continue); return
             }
-            return
         }
 
-        // 2) 失败/中止 → 结束当前，跳下一个
-        if (containsAny(allText, FAIL_KEYS)) {
-            val okBtn = findBest(clickables, texts, listOf(listOf("确定", "好", "ok")))
-            finishCurrent(false, okBtn)
-            return
+        // ---------- 5) 捆绑包名称输入：填入并继续 ----------
+        if (containsAny(allText, BUNDLE_KEYS)) {
+            val edit = nodes.firstOrNull { it.editable }
+            if (edit != null) {
+                val args = Bundle()
+                args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "应用")
+                edit.node?.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+                handler.postDelayed(retry, 600)
+                return
+            }
         }
 
-        // 3) 常规正向按钮（按优先级）
-        val btn = findBest(clickables, texts, POSITIVE_KEYS_PRIORITY)
-        if (btn != null) {
-            click(btn)
-            return
-        }
+        // ---------- 6) 风险检测：仍要安装 ----------
+        val risky = findButton(nodes, RISKY_KEYS_GROUPS)
+        if (risky != null) { click(risky); return }
+
+        // ---------- 7) 主安装按钮（排除推荐位） ----------
+        val btn = findButton(nodes, POSITIVE_KEYS_GROUPS)
+        if (btn != null) { click(btn); return }
 
         if (force) {
-            // 强制兜底：找不到正向按钮时尝试下滑找按钮再点
             root.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
-            handler.postDelayed(pending, 800)
+            handler.postDelayed(retry, 800)
         }
     }
 
-    /** 收集节点文本与可点击节点 */
-    private fun collect(node: AccessibilityNodeInfo?, texts: MutableList<String>,
-                        clickables: MutableList<AccessibilityNodeInfo>, depth: Int) {
-        if (node == null || depth > 40) return
-        node.text?.toString()?.takeIf { it.isNotBlank() }?.let { texts.add(it) }
-        node.contentDescription?.toString()?.takeIf { it.isNotBlank() }?.let { texts.add(it) }
-        if (node.isClickable) clickables.add(node)
+    private fun doBack(reason: String) {
+        val now = System.currentTimeMillis()
+        if (now - lastClickTime < 1200) return
+        lastClickKey = "BACK:$reason"
+        lastClickTime = now
+        backCount++
+        lastActivity = now
+        performGlobalAction(GLOBAL_ACTION_BACK)
+    }
+
+    private fun collect(node: AccessibilityNodeInfo?, out: ArrayList<N>, depth: Int) {
+        if (node == null || depth > 45) return
+        val n = N()
+        n.node = node
+        val t = node.text?.toString()?.trim() ?: ""
+        val d = node.contentDescription?.toString()?.trim() ?: ""
+        n.label = if (t.length >= d.length) t else d
+        n.className = node.className?.toString() ?: ""
+        n.clickable = node.isClickable
+        n.checkable = node.isCheckable
+        n.checked = node.isChecked
+        n.editable = n.className.contains("EditText")
+        n.enabled = node.isEnabled
+        n.isLeafButton = n.clickable && n.label.isNotEmpty() && n.label.length <= 12 &&
+            (n.className.contains("Button") || n.className.contains("TextView") ||
+                n.className.contains("CheckBox") || n.className.contains("Text"))
+        out.add(n)
         for (i in 0 until node.childCount) {
-            try { collect(node.getChild(i), texts, clickables, depth + 1) } catch (_: Exception) { }
+            try { collect(node.getChild(i), out, depth + 1) } catch (_: Exception) { }
         }
     }
 
     private fun installUiScore(text: String): Int {
         var s = 0
-        for (k in listOf("安装", "install", "Install", "应用来源", "未知来源", "权限")) {
+        for (k in listOf("安装", "install", "Install", "应用来源", "未知来源", "权限", "继续安装")) {
             if (text.contains(k, true)) s++
         }
         return s
     }
 
-    /**
-     * 在可点击节点中按关键词优先级找最佳目标。
-     * 规则：
-     * - 命中「危险词」的直接排除（取消/拒绝/返回/以后/关闭等）；
-     * - 关键词按优先级从高到低匹配（仍要安装 > 继续安装 > 安装 > 下一步 > 继续 > 确定 > OK）；
-     * - 只选真正可点击的节点（自身可点击，或父节点可点击）。
-     */
-    private fun findBest(clickables: List<AccessibilityNodeInfo>, texts: List<String>,
-                         priority: List<List<String>>): AccessibilityNodeInfo? {
-        val textSet = HashSet(texts)
-        for (group in priority) {
-            var fallback: AccessibilityNodeInfo? = null
-            for (node in clickables) {
-                val label = (node.text?.toString() ?: "") + " " + (node.contentDescription?.toString() ?: "")
-                val l = label.trim().lowercase()
-                if (l.isEmpty()) continue
-                if (containsAny(label, DANGER_KEYS)) continue
-                if (group.any { l.contains(it.lowercase()) }) {
-                    // 优先命中按钮类的短文本（避免点到正文段落）
-                    if (l.length <= 20) return node
-                    if (fallback == null) fallback = node
-                }
-            }
-            if (fallback != null) return fallback
-        }
-        // 兜底：界面出现关键文案但按钮文字不匹配时，点击包含关键文案节点的可点击祖先
-        for (t in texts) {
-            val low = t.lowercase()
-            if (priority.flatten().any { low.contains(it.lowercase()) } && !containsAny(t, DANGER_KEYS)) {
-                val anc = findClickableAncestor(rootInActiveWindow?.findAccessibilityNodeInfosByText(t)?.firstOrNull())
-                if (anc != null) return anc
-            }
-        }
-        return null
-    }
+    /** 是否处于推荐区（“安装此应用的人也安装了”） */
+    private fun isRecoContext(text: String): Boolean = containsAny(text, RECO_KEYS)
 
-    private fun findClickableAncestor(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
-        var n = node
-        var depth = 0
-        while (n != null && depth < 10) {
-            if (n.isClickable) return n
-            n = n.parent
-            depth++
+    /**
+     * 找按钮。规则：
+     * - 候选必须可点击且文本较短（按钮类）；
+     * - 排除危险词、推荐区文字、包含“安装了/已安装”等推荐文案；
+     * - exact=true 时要求文字与关键词完全一致（防点到长文案）；
+     * - “安装”关键词在推荐语境下要求精确匹配，避免误点推荐列表。
+     */
+    private fun findButton(nodes: List<N>, groups: List<List<String>>,
+                           exact: Boolean = false, allowFuzzy: Boolean = false): AccessibilityNodeInfo? {
+        for (group in groups) {
+            var fallback: N? = null
+            for (n in nodes) {
+                if (!n.clickable && !n.checkable) continue
+                val label = n.label.trim()
+                if (label.isEmpty() || label.length > (if (exact) 8 else 16)) continue
+                if (containsAny(label, DANGER_KEYS)) continue
+                if (containsAny(label, RECO_KEYS)) continue
+                val l = label.lowercase()
+                val hit = group.any { g -> l == g.lowercase() || (!exact && l.contains(g.lowercase())) }
+                if (!hit) continue
+                if (n.isLeafButton || n.checkable) return n.node
+                if (fallback == null) fallback = n
+            }
+            if (fallback != null) return fallback.node
+        }
+        if (!allowFuzzy && !exact) {
+            // 兜底：关键文案出现在长文本里 → 点其可点击祖先（仍排除推荐/危险）
+            for (n in nodes) {
+                if (!n.clickable) continue
+                val label = n.label.trim()
+                if (containsAny(label, DANGER_KEYS) || containsAny(label, RECO_KEYS)) continue
+                if (label.length <= 16) continue
+                if (groups.flatten().any { label.contains(it, true) }) return n.node
+            }
         }
         return null
     }
@@ -237,7 +275,7 @@ class InstallerService : AccessibilityService() {
     private fun click(node: AccessibilityNodeInfo) {
         val key = (node.text?.toString() ?: "") + "|" + (node.viewIdResourceName ?: "")
         val now = System.currentTimeMillis()
-        if (key == lastClickKey && now - lastClickTime < 1000) return // 防重复点击
+        if (key == lastClickKey && now - lastClickTime < 1000) return
         lastClickKey = key
         lastClickTime = now
         val ok = node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
@@ -245,24 +283,23 @@ class InstallerService : AccessibilityService() {
         lastActivity = now
     }
 
-    /** 当前安装结束，进入下一个 */
     fun finishCurrent(success: Boolean, dismissBtn: AccessibilityNodeInfo? = null) {
         if (state != STATE_INSTALLING) return
         if (success) okCount++ else failCount++
         dismissBtn?.let {
             try {
-                if (!containsAny((it.text?.toString() ?: "") + (it.contentDescription?.toString() ?: ""), DANGER_KEYS)) {
-                    it.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                }
+                val lb = (it.text?.toString() ?: "") + (it.contentDescription?.toString() ?: "")
+                if (!containsAny(lb, DANGER_KEYS)) it.performAction(AccessibilityNodeInfo.ACTION_CLICK)
             } catch (_: Exception) { }
         }
-        // 关闭当前安装界面
         performGlobalAction(GLOBAL_ACTION_BACK)
+        if (success) performGlobalAction(GLOBAL_ACTION_BACK) // 退出推荐页也要返回
         index++
+        backCount = 0
         lastActivity = System.currentTimeMillis()
         lastClickKey = ""
         if (index < queue.size) {
-            handler.postDelayed({ launchCurrent() }, 1500)
+            handler.postDelayed({ launchCurrent() }, 1800)
         } else {
             state = STATE_DONE
             Toast.makeText(this, "全部完成：成功 $okCount 个，失败 $failCount 个", Toast.LENGTH_LONG).show()
@@ -275,12 +312,7 @@ class InstallerService : AccessibilityService() {
         if (index >= queue.size) return
         val path = queue[index]
         val f = File(path)
-        if (!f.exists()) {
-            failCount++
-            index++
-            launchCurrent()
-            return
-        }
+        if (!f.exists()) { failCount++; index++; launchCurrent(); return }
         currentApk = path
         lastActivity = System.currentTimeMillis()
         Toast.makeText(this, "正在安装(${index + 1}/${queue.size})：${f.name}", Toast.LENGTH_SHORT).show()
@@ -290,42 +322,72 @@ class InstallerService : AccessibilityService() {
     private fun containsAny(text: String, keys: List<String>): Boolean =
         keys.any { text.contains(it, true) }
 
-    /** 系统安装器相关包名（覆盖原生与主流厂商） */
+    // ---------------- 关键词库 ----------------
+
     private val INSTALLER_PKGS = listOf(
-        "com.android.packageinstaller",
-        "com.google.android.packageinstaller",
-        "com.android.permissioncontroller",
-        "com.miui.packageinstaller",        // 小米
-        "com.miui.securitycenter",
-        "com.huawei.packageinstaller",      // 华为/荣耀
-        "com.hihonor.packageinstaller",
-        "com.oplus.safecenter",             // OPPO
-        "com.coloros.safecenter",
-        "com.iqoo.secure",                  // vivo
-        "com.vivo.permissionmanager",
-        "com.sec.android.app.samsungapps",  // 三星
-        "com.samsung.android.packageinstaller",
-        "com.android.systemui"              // 部分弹窗
+        "com.android.packageinstaller", "com.google.android.packageinstaller",
+        "com.android.permissioncontroller", "com.miui.packageinstaller",
+        "com.miui.securitycenter", "com.huawei.packageinstaller",
+        "com.hihonor.packageinstaller", "com.hihonor.securitycenter",
+        "com.hihonor.appmarket", "com.oplus.safecenter", "com.coloros.safecenter",
+        "com.iqoo.secure", "com.vivo.permissionmanager",
+        "com.sec.android.app.samsungapps", "com.samsung.android.packageinstaller",
+        "com.android.systemui", "com.huawei.systemmanager"
     )
 
-    /** 正向按钮关键词，按优先级分组 */
-    private val POSITIVE_KEYS_PRIORITY = listOf(
-        listOf("仍要安装", "继续安装", "install anyway", "install regardless"),
-        listOf("安装", "install"),
-        listOf("继续", "下一步", "continue", "next"),
-        listOf("确定", "好", "允许", "同意", "确定安装"),
-        listOf("ok")
-    )
-
-    /** 完成判定关键词 */
+    /** 完成判定 */
     private val DONE_KEYS = listOf("安装完成", "应用已安装", "已安装完成", "app installed", "successfully installed")
 
-    /** 失败判定关键词 */
+    /** 失败判定 */
     private val FAIL_KEYS = listOf("安装失败", "无法安装", "应用未安装", "已取消", "安装未完成", "未安装应用")
 
-    /** 危险词：绝不能点 */
+    /** ICP 备案/拦截类弹窗 → 返回键关闭 */
+    private val BLOCKED_POPUP_KEYS = listOf(
+        "icp备案", "未进行icp", "备案", "工信部", "未上架", "未经审核", "安全检测未通过",
+        "应用来源不明", "风险应用提醒", "存在风险", "检测到风险", "禁止安装",
+        "该应用未经过", "icp", "domain filed"
+    )
+
+    /** 普通弹窗提示词（配合关闭按钮） */
+    private val POPUP_HINT_KEYS = listOf("提示", "提醒", "确认", "风险", "弹窗", "注意", "声明", "免责", "备案")
+
+    /** 关闭弹窗按钮（精确匹配） */
+    private val CLOSE_KEYS_GROUPS = listOf(
+        listOf("知道了", "我知道了", "我知道", "我知道啦", "确定", "关闭", "好"),
+        listOf("×", "x", "✕", "✖", "关闭弹窗", "close")
+    )
+
+    /** 勾选框关键词 */
+    private val CHECK_KEYS = listOf(
+        "我已阅读", "已阅读并同意", "同意", "已知悉", "我已知晓", "知晓", "了解",
+        "风险确认", "我确认", "勾选", "我自愿", "责任自负", "已明白", "阅读并同意"
+    )
+
+    /** 捆绑包检测 */
+    private val BUNDLE_KEYS = listOf("捆绑", "应用名称", "疑似捆绑", "输入应用名称", "请输入")
+
+    /** 风险继续按钮 */
+    private val RISKY_KEYS_GROUPS = listOf(
+        listOf("仍要安装", "我仍要安装", "无视风险", "坚持安装", "继续安装", "风险自负", "install anyway", "install regardless", "仍然安装")
+    )
+
+    /** 主安装按钮，按优先级 */
+    private val POSITIVE_KEYS_GROUPS = listOf(
+        listOf("安装", "install"),
+        listOf("继续", "下一步", "continue", "next"),
+        listOf("确定", "允许", "同意", "ok")
+    )
+
+    /** 推荐区关键词：绝不点击 */
+    private val RECO_KEYS = listOf(
+        "也安装了", "还安装了", "也在安装", "推荐", "猜你", "猜您", "喜欢", "大家都在",
+        "更多应用", "热门", "精品", "广告", " Advertisement", "Sponsored",
+        "正在安装", "已安装的应用", "安装过的应用"
+    )
+
+    /** 危险词：绝不点击 */
     private val DANGER_KEYS = listOf(
-        "取消", "拒绝", "返回", "以后再说", "暂不", "禁止", "稍后", "退出",
+        "取消", "拒绝", "返回", "以后再说", "暂不", "禁止", "稍后", "退出", "卸载",
         "cancel", "deny", "later", "dismiss", "close", "no"
     )
 }
