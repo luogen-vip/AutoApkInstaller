@@ -82,6 +82,8 @@ class InstallerService : AccessibilityService() {
     }
 
     private val pending = Runnable { tryProcess(false) }
+    private var lastGestureKey = ""
+    private var lastGestureTime = 0L
     private val retry = Runnable { tryProcess(false) }
 
     override fun onServiceConnected() {
@@ -195,60 +197,55 @@ class InstallerService : AccessibilityService() {
             click(closeBtn); return
         }
 
-        // ---------- 4) 勾选协议/风险确认（多策略 + 手势坐标点击兜底） ----------
+        // ---------- 4) 勾选协议/风险确认（全部直接手势模拟手指点击，最可靠） ----------
         if (containsAny(allText, CHECK_CONTEXT_KEYS)) {
-            // 策略1：标准 checkable 控件未勾选（任意文字）
-            for (n in nodes) {
-                if (n.checkable && !n.checked && n.enabled) { clickSmart(n); return }
+            val textN = nodes.firstOrNull { containsAny(it.label, CHECK_CONTEXT_KEYS) && it.bounds.width() > 0 }
+            val textCy = textN?.bounds?.centerY() ?: -1
+
+            // 策略1：标准 checkable 控件未勾选 → 优先选与协议文字同一行的，直接手势点它中心
+            val checkables = nodes.filter { n ->
+                n.checkable && !n.checked && n.enabled && n.bounds.width() > 0 && n.bounds.height() > 0
             }
-            // 策略2：className 是 CheckBox/RadioButton/Switch/ToggleButton 但系统未标记 checkable
+            if (checkables.isNotEmpty()) {
+                val target = if (textCy > 0) {
+                    checkables.minByOrNull { Math.abs(it.bounds.centerY() - textCy) }
+                        ?: checkables.first()
+                } else checkables.first()
+                gestureTap(target.bounds.centerX(), target.bounds.centerY())
+                return
+            }
+            // 策略2：className 是 CheckBox/RadioButton/Switch 等但系统未标记 checkable → 手势点中心
             for (n in nodes) {
-                if (!n.checked && n.enabled &&
+                if (!n.checked && n.enabled && n.bounds.width() > 0 && n.bounds.height() > 0 &&
                     (n.className.contains("CheckBox") || n.className.contains("RadioButton") ||
                      n.className.contains("Switch") || n.className.contains("ToggleButton") ||
                      n.className.contains("CheckedTextView"))) {
-                    clickSmart(n); return
-                }
-            }
-            // 策略3：找到“已了解…”文字节点，点击它同一行（同 y 中线）的可点击控件（勾选框就在文字左侧）
-            val textN = nodes.firstOrNull { containsAny(it.label, CHECK_CONTEXT_KEYS) && it.bounds.width() > 0 }
-            if (textN != null) {
-                val cy = textN.bounds.centerY()
-                // 3a: 文字节点本身可点击 → 点它
-                var anc: AccessibilityNodeInfo? = textN.node
-                var d2 = 0
-                while (anc != null && d2 < 8) {
-                    if (anc.isClickable) break
-                    anc = anc.parent; d2++
-                }
-                if (anc != null && anc.isClickable) {
-                    val rn = N()
-                    rn.node = anc
-                    rn.label = textN.label
-                    try { anc.getBoundsInScreen(rn.bounds) } catch (_: Exception) { }
-                    rn.enabled = true
-                    clickSmart(rn, label = textN.label); return
-                }
-                // 3b: 同一行的可点击节点（排除推荐/危险）
-                val row = nodes.filter {
-                    it.clickable && it.enabled && it.bounds.width() > 0 &&
-                        Math.abs(it.bounds.centerY() - cy) < Math.max(60, textN.bounds.height() / 2) &&
-                        !containsAny(it.label, DANGER_KEYS) && !containsAny(it.label, RECO_KEYS)
-                }.minByOrNull { it.bounds.width() } // 最小的（通常是勾选框本身）
-                if (row != null) { clickSmart(row); return }
-                // 3c: 直接手势点击文字左侧的勾选位置（文字左边 40px，或文字行首）
-                val tx = Math.max(textN.bounds.left - 60, 30)
-                if (textN.bounds.centerY() > 0) {
-                    gestureTap(tx, cy)
+                    gestureTap(n.bounds.centerX(), n.bounds.centerY())
                     return
                 }
+            }
+            // 策略3：协议文字同一行的可点击控件（勾选框就在文字左侧），手势点最小的一个
+            if (textN != null) {
+                val cy = textN.bounds.centerY()
+                val row = nodes.filter {
+                    it.enabled && it.bounds.width() > 0 && it.bounds.height() > 0 &&
+                        Math.abs(it.bounds.centerY() - cy) < Math.max(60, textN.bounds.height() / 2) &&
+                        it.bounds.left < textN.bounds.right &&
+                        !containsAny(it.label, DANGER_KEYS) && !containsAny(it.label, RECO_KEYS)
+                }.minByOrNull { it.bounds.width() }
+                if (row != null) { gestureTap(row.bounds.centerX(), row.bounds.centerY()); return }
+                // 策略4：手势点击协议文字左侧偏移位置（勾选圆圈区域）
+                val tx = Math.max(textN.bounds.left - 60, 30)
+                gestureTap(tx, cy)
+                return
             }
         } else {
             // 勾选框自身带关键词文字的场景
             for (n in nodes) {
                 if ((n.checkable || n.className.contains("CheckBox")) && !n.checked && n.enabled &&
-                    containsAny(n.label, CHECK_KEYS)) {
-                    clickSmart(n); return
+                    containsAny(n.label, CHECK_KEYS) && n.bounds.width() > 0) {
+                    gestureTap(n.bounds.centerX(), n.bounds.centerY())
+                    return
                 }
             }
         }
@@ -389,16 +386,21 @@ class InstallerService : AccessibilityService() {
         }
     }
 
-    /** 手势点击屏幕坐标（对自绘控件/非标准控件最可靠） */
+    /** 手势点击屏幕坐标（对自绘控件/非标准控件最可靠）；同一位置 1.5 秒内只点一次 */
     private fun gestureTap(x: Int, y: Int) {
         if (x <= 0 || y <= 0) return
+        val now = System.currentTimeMillis()
+        val gx = x / 40; val gy = y / 40 // 40px 网格归并，视为同一位置
+        if ("$gx,$gy" == lastGestureKey && now - lastGestureTime < 1500) return
+        lastGestureKey = "$gx,$gy"
+        lastGestureTime = now
         try {
             val path = android.graphics.Path().apply { moveTo(x.toFloat(), y.toFloat()) }
             val stroke = android.accessibilityservice.GestureDescription.StrokeDescription(path, 0, 60)
             dispatchGesture(android.accessibilityservice.GestureDescription.Builder()
                 .addStroke(stroke).build(), null, null)
         } catch (_: Exception) { }
-        lastActivity = System.currentTimeMillis()
+        lastActivity = now
     }
 
     fun finishCurrent(success: Boolean, dismissBtn: AccessibilityNodeInfo? = null) {
