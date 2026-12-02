@@ -146,7 +146,7 @@ class InstallerService : AccessibilityService() {
         // ---------- 2) ICP 备案类拦截弹窗：按返回键关闭 ----------
         if (containsAny(allText, BLOCKED_POPUP_KEYS)) {
             val kb = findButton(nodes, listOf(listOf("知道了", "我知道", "仍要安装", "继续安装")), exact = true)
-            if (kb != null && kb.enabled) { click(kb); return }
+            if (kb != null && kb.isEnabled) { click(kb); return }
             // 按钮点不了/找不到 → 返回键关闭弹窗（可反复）
             doBack(allText)
             return
@@ -154,7 +154,7 @@ class InstallerService : AccessibilityService() {
 
         // ---------- 3) 普通可关闭弹窗（知道了/关闭/×） ----------
         val closeBtn = findButton(nodes, CLOSE_KEYS_GROUPS, exact = true)
-        if (closeBtn != null && closeBtn.enabled && containsAny(allText, POPUP_HINT_KEYS)) {
+        if (closeBtn != null && closeBtn.isEnabled && containsAny(allText, POPUP_HINT_KEYS)) {
             click(closeBtn); return
         }
 
