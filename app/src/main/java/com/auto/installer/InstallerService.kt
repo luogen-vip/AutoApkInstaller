@@ -199,18 +199,29 @@ class InstallerService : AccessibilityService() {
 
         // ---------- 4) 勾选协议/风险确认（全部直接手势模拟手指点击，最可靠） ----------
         if (containsAny(allText, CHECK_CONTEXT_KEYS)) {
-            var textN = nodes.firstOrNull { containsAny(it.label, CHECK_CONTEXT_KEYS) && it.bounds.width() > 0 }
+            // 关键：优先选“已了解…”协议正文，而不是含相同关键词的标题
+            // （如“未经荣耀安全审核”标题和协议正文都含“未经荣耀”）
+            val cands = nodes.filter { it.bounds.width() > 0 && it.bounds.height() > 0 &&
+                containsAny(it.label, CHECK_CONTEXT_KEYS) }
+            var textN = cands.firstOrNull { it.label.contains("已了解") }
+                ?: cands.firstOrNull { it.label.contains("已知悉") }
+                ?: cands.firstOrNull { it.label.contains("我已知晓") }
+                ?: cands.firstOrNull { it.label.contains("存在风险") }
+                // 标题一般只有一行（高度小），协议正文多行（高度大）→ 取最高的
+                ?: cands.maxByOrNull { it.bounds.height() }
+
             val textCy = textN?.bounds?.centerY() ?: -1
 
             // 策略1：标准 checkable 控件未勾选 → 优先选与协议文字同一行的，直接手势点它中心
             val checkables = nodes.filter { n ->
                 n.checkable && !n.checked && n.enabled && n.bounds.width() > 0 && n.bounds.height() > 0
             }
-            if (checkables.isNotEmpty()) {
+                if (checkables.isNotEmpty()) {
                 val target = if (textCy > 0) {
                     checkables.minByOrNull { Math.abs(it.bounds.centerY() - textCy) }
                         ?: checkables.first()
                 } else checkables.first()
+                diag("勾选策略1 checkable=${checkables.size} 点(${target.bounds.centerX()},${target.bounds.centerY()})")
                 gestureTap(target.bounds.centerX(), target.bounds.centerY())
                 return
             }
@@ -220,6 +231,7 @@ class InstallerService : AccessibilityService() {
                     (n.className.contains("CheckBox") || n.className.contains("RadioButton") ||
                      n.className.contains("Switch") || n.className.contains("ToggleButton") ||
                      n.className.contains("CheckedTextView"))) {
+                    diag("勾选策略2 ${n.className.substringAfterLast('.')} 点(${n.bounds.centerX()},${n.bounds.centerY()})")
                     gestureTap(n.bounds.centerX(), n.bounds.centerY())
                     return
                 }
@@ -255,9 +267,13 @@ class InstallerService : AccessibilityService() {
                         it.bounds.left < textN.bounds.right &&
                         !containsAny(it.label, DANGER_KEYS) && !containsAny(it.label, RECO_KEYS)
                 }.minByOrNull { it.bounds.width() }
-                if (row != null) { gestureTap(row.bounds.centerX(), row.bounds.centerY()); return }
+                if (row != null) {
+                    diag("勾选策略3 行内控件(${row.bounds.centerX()},${row.bounds.centerY()}${row.bounds.width()}x${row.bounds.height()})")
+                    gestureTap(row.bounds.centerX(), row.bounds.centerY()); return
+                }
                 // 策略4：手势点击协议文字左侧偏移位置（勾选圆圈区域）
                 val tx = Math.max(textN.bounds.left - 60, 30)
+                diag("勾选策略4 文字区(${textN.bounds.left},${textN.bounds.top} ${textN.bounds.width()}x${textN.bounds.height()}) 点($tx,$cy)")
                 gestureTap(tx, cy)
                 return
             }
@@ -296,6 +312,15 @@ class InstallerService : AccessibilityService() {
             rootInActiveWindow?.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
             handler.postDelayed(retry, 800)
         }
+    }
+
+    /** 诊断提示（限频） */
+    private var lastDiag = 0L
+    private fun diag(msg: String) {
+        val now = System.currentTimeMillis()
+        if (now - lastDiag < 3000) return
+        lastDiag = now
+        Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
     }
 
     private fun doBack(reason: String) {
