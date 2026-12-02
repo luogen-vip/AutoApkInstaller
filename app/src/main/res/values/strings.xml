@@ -1,0 +1,6 @@
+<resources>
+    <string name="app_name">智能批量装</string>
+    <string name="service_label">智能批量装 - 自动安装引擎</string>
+    <string name="service_summary">批量安装APK时自动点击“安装/继续/仍要安装”按钮</string>
+    <string name="service_desc">批量安装APK时，本服务会自动识别系统安装界面上的按钮（安装、继续安装、仍要安装、完成等），并自动点击以完成安装，同时自动处理常见弹窗。不会点击“取消/拒绝”等按钮。</string>
+</resources>

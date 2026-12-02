@@ -1,0 +1,7 @@
+<resources>
+    <style name="Theme.AutoInstaller" parent="Theme.Material3.Light.NoActionBar">
+        <item name="colorPrimary">#2563EB</item>
+        <item name="colorPrimaryDark">#1D4ED8</item>
+        <item name="colorAccent">#2563EB</item>
+    </style>
+</resources>
